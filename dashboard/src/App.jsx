@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts";
+import FLClients from "./FLClients";
 
 const API = "http://localhost:3000";
 const WS  = "ws://localhost:3001";
@@ -84,6 +85,9 @@ const NAV_ITEMS = [
     { key: "jobs",      label: "Jobs",      icon: "≣", badgeKey: "pending" },
     { key: "workflows", label: "Workflows", icon: "⬡" },
   ]},
+  { section: "Federated Learning", items: [
+    { key: "fl_clients", label: "Client Selection", icon: "⚡" },
+  ]},
   { section: "System", items: [
     { key: "workers",    label: "Workers",    icon: "▣" },
     { key: "deadletter", label: "Dead-letter", icon: "✕", badgeKey: "failed" },
@@ -96,11 +100,12 @@ const JOB_TYPES = [
 ];
 
 const ACCENT = {
-  dashboard: "#3b82f6",
-  jobs:      "#8b5cf6",
-  workflows: "#06b6d4",
-  workers:   "#10b981",
-  deadletter:"#ef4444",
+  dashboard:  "#3b82f6",
+  jobs:       "#8b5cf6",
+  workflows:  "#06b6d4",
+  fl_clients: "#f59e0b",
+  workers:    "#10b981",
+  deadletter: "#ef4444",
 };
 
 export default function App() {
@@ -716,6 +721,11 @@ export default function App() {
                 </div>
               ))}
             </div>
+          )}
+
+          {/* ── FEDERATED LEARNING: INTELLIGENT CLIENT SELECTION ── */}
+          {page === "fl_clients" && (
+            <FLClients onToast={showToast} />
           )}
         </div>
       </div>

@@ -1,0 +1,130 @@
+/* FL Intelligent Client Selection Dedicated Stylesheet */
+
+:root {
+  --fl-amber: #f59e0b;
+  --fl-amber-light: #fbbf24;
+  --fl-amber-bg: rgba(245, 158, 11, 0.12);
+  --fl-amber-border: rgba(245, 158, 11, 0.4);
+
+  /* Stacked Contribution Bar Metric Colors */
+  --fl-metric-reliability: #3b82f6; /* Blue */
+  --fl-metric-dataset:     #10b981; /* Emerald */
+  --fl-metric-quality:     #8b5cf6; /* Purple */
+  --fl-metric-compute:     #f59e0b; /* Amber */
+  --fl-metric-network:     #06b6d4; /* Cyan */
+}
+
+/* FL Theme Containers */
+.fl-card {
+  background: #0a0f1a;
+  border: 1px solid #1f2937;
+  border-radius: 12px;
+  padding: 16px;
+  position: relative;
+  transition: border-color 0.2s ease;
+}
+
+.fl-card:hover {
+  border-color: #374151;
+}
+
+.fl-card-amber {
+  border-color: var(--fl-amber-border);
+  box-shadow: 0 0 15px rgba(245, 158, 11, 0.05);
+}
+
+/* Contribution Bar Segments */
+.fl-contrib-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: #111827;
+  border: 1px solid #1f2937;
+  width: 100%;
+}
+
+.fl-contrib-segment {
+  height: 100%;
+  transition: width 0.3s ease;
+}
+
+.fl-contrib-reliability {
+  background-color: var(--fl-metric-reliability);
+}
+.fl-contrib-dataset {
+  background-color: var(--fl-metric-dataset);
+}
+.fl-contrib-quality {
+  background-color: var(--fl-metric-quality);
+}
+.fl-contrib-compute {
+  background-color: var(--fl-metric-compute);
+}
+.fl-contrib-network {
+  background-color: var(--fl-metric-network);
+}
+
+/* Metric Legend Dots */
+.fl-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.fl-dot-reliability { background: var(--fl-metric-reliability); }
+.fl-dot-dataset     { background: var(--fl-metric-dataset); }
+.fl-dot-quality     { background: var(--fl-metric-quality); }
+.fl-dot-compute     { background: var(--fl-metric-compute); }
+.fl-dot-network     { background: var(--fl-metric-network); }
+
+/* Client Selection Row Status */
+.fl-row-selected {
+  background: rgba(245, 158, 11, 0.05) !important;
+  border-left: 3px solid var(--fl-amber);
+}
+
+.fl-row-dimmed {
+  opacity: 0.42;
+  filter: grayscale(40%);
+  transition: opacity 0.2s ease, filter 0.2s ease;
+}
+
+.fl-row-dimmed:hover {
+  opacity: 0.85;
+  filter: grayscale(0%);
+}
+
+/* Slider Custom Styles */
+.fl-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 3px;
+  background: #1f2937;
+  outline: none;
+}
+
+.fl-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--fl-amber);
+  cursor: pointer;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.6);
+  border: 2px solid #040810;
+}
+
+.fl-slider::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--fl-amber);
+  cursor: pointer;
+  border: 2px solid #040810;
+}
+
