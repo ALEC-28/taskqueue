@@ -39,6 +39,29 @@ const selectStyle = {
   outline: 'none'
 };
 
+const inputStyle = {
+  background: C.s1,
+  color: C.text,
+  border: `1px solid ${C.border}`,
+  borderRadius: 8,
+  padding: '8px 12px',
+  fontFamily: 'Outfit',
+  fontSize: 13,
+  outline: 'none',
+  width: '100%',
+  boxSizing: 'border-box',
+};
+
+const TASK_TEMPLATES = {
+  send_welcome_email: '{\n  "to": "user@example.com",\n  "subject": "Welcome to TaskQueue"\n}',
+  resize_image: '{\n  "image_id": "img_4821",\n  "width": 1024,\n  "height": 768\n}',
+  generate_invoice: '{\n  "order_id": "ord_9012",\n  "amount": 149.99\n}',
+  slow_job: '{\n  "duration_seconds": 25\n}',
+  fail_always: '{\n  "test_retry": true\n}',
+  fl_training: '{\n  "client_id": "fl-node-001",\n  "fl_round": 1,\n  "duration_ms": 600\n}',
+  default: '{\n  "action": "process_data",\n  "param1": "sample_value"\n}',
+};
+
 const navItems = [
   { id: 'dashboard', label: 'Overview', icon: LayoutDashboard },
   { id: 'jobs', label: 'Jobs', icon: Database },
@@ -52,7 +75,7 @@ const navItems = [
 
 const JOB_TYPES = [
   "send_welcome_email", "resize_image", "generate_invoice",
-  "fraud_check", "send_otp_sms", "slow_job", "fail_always"
+  "slow_job", "fail_always", "fl_training", "default"
 ];
 
 // ─── sub-components ─────────────────────────────────────────────────────────
@@ -130,10 +153,11 @@ function QueueBadge({ queue }) {
 
 // ─── App ─────────────────────────────────────────────────────────────────────
 export default function App() {
-  const [sidebarVisible, setSidebarVisible] = useState(false)
-  const [activeNav, setActiveNav] = useState('dashboard')
-  const [mounted, setMounted] = useState(false)
-
+  const [sidebarVisible] = useState(true); // always visible
+  const showSidebar = () => {}; // no-op – sidebar is always visible
+  const hideSidebar = () => {}; // no-op
+  const [mounted, setMounted] = useState(false);
+  const [activeNav, setActiveNav] = useState(window.location.hash.replace('#', '') || 'dashboard');
   const [jobs, setJobs] = useState([]);
   const [workflows, setWorkflows] = useState([]);
   const [throughput, setTP] = useState(Array.from({ length: 12 }, () => ({ t: "", v: 0 })));
@@ -143,6 +167,16 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [selected, setSelected] = useState(null);
   const [showSubmit, setShowSubmit] = useState(false);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [taskName, setTaskName] = useState("send_welcome_email");
+  const [taskType, setTaskType] = useState("send_welcome_email");
+  const [taskDescription, setTaskDescription] = useState("");
+  const [taskPriority, setTaskPriority] = useState("default");
+  const [taskPayload, setTaskPayload] = useState(TASK_TEMPLATES.send_welcome_email);
+  const [taskDelaySeconds, setTaskDelaySeconds] = useState("0");
+  const [taskScheduledAt, setTaskScheduledAt] = useState("");
+  const [taskCount, setTaskCount] = useState("1");
+  const [taskSubmitting, setTaskSubmitting] = useState(false);
   const [submitName, setSubmitName] = useState("send_welcome_email");
   const [submitQueue, setSubmitQueue] = useState("default");
   const [submitDelay, setSubmitDelay] = useState("0");
@@ -189,9 +223,6 @@ export default function App() {
   const wsRef = useRef(null);
 
   useEffect(() => { setTimeout(() => setMounted(true), 80) }, [])
-
-  const showSidebar = () => setSidebarVisible(true)
-  const hideSidebar = () => setSidebarVisible(false)
 
   async function fetchJobs() {
     try {
@@ -368,6 +399,86 @@ export default function App() {
     setTimeout(() => setToast(null), 2800);
   }
 
+  function onTaskTypeChange(type) {
+    setTaskType(type);
+    if (!taskName || JOB_TYPES.includes(taskName)) {
+      setTaskName(type);
+    }
+    if (TASK_TEMPLATES[type]) {
+      setTaskPayload(TASK_TEMPLATES[type]);
+    }
+  }
+
+  async function handleCreateCustomTask() {
+    if (!taskName.trim()) {
+      showToast("Task name is required", "error");
+      return;
+    }
+    let parsedPayload = {};
+    if (taskPayload.trim()) {
+      try {
+        parsedPayload = JSON.parse(taskPayload);
+      } catch (err) {
+        showToast("Payload must be valid JSON: " + err.message, "error");
+        return;
+      }
+    }
+
+    setTaskSubmitting(true);
+    try {
+      const body = {
+        name: taskName.trim(),
+        task_type: taskType,
+        description: taskDescription.trim(),
+        priority: taskPriority,
+        queue: taskPriority,
+        payload: parsedPayload,
+        count: parseInt(taskCount, 10) || 1,
+      };
+
+      if (taskScheduledAt) {
+        body.scheduled_at = taskScheduledAt;
+      } else if (parseInt(taskDelaySeconds, 10) > 0) {
+        body.delay_seconds = parseInt(taskDelaySeconds, 10);
+      }
+
+      const res = await fetch(`${API}/jobs`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to create task");
+
+      const label = body.count > 1 ? `${body.count} × ${taskName}` : taskName;
+      showToast(`Task created: ${label} → ${taskPriority} queue`, "success");
+      setShowCreateModal(false);
+      setTaskDescription("");
+      setTaskScheduledAt("");
+      setTaskDelaySeconds("0");
+      fetchJobs();
+      fetchWorkers();
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      setTaskSubmitting(false);
+    }
+  }
+
+  async function cancelJob(jobId) {
+    try {
+      const res = await fetch(`${API}/jobs/${jobId}/cancel`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to cancel");
+      showToast(`Job ${jobId.slice(0, 8)} cancelled`, "info");
+      fetchJobs();
+      if (selected?.id === jobId) setSelected(prev => ({ ...prev, status: 'cancelled' }));
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
   async function submitJob() {
     try {
       const count = Math.max(1, parseInt(submitCount, 10) || 1);
@@ -457,30 +568,27 @@ export default function App() {
 
   return (
     <div style={{
-      display: 'flex', width: '100vw', height: '100vh', background: C.bg, position: 'relative',
+      display: 'flex', width: '100%', height: '100vh', background: C.bg, position: 'relative',
       opacity: mounted ? 1 : 0, transition: 'opacity 0.5s ease', color: C.text
     }}>
 
-      {/* ── hover trigger zone ── */}
-      <div
-        ref={triggerRef}
-        onMouseEnter={showSidebar}
-        style={{ position: 'fixed', top: 0, left: 0, width: 56, height: '100vh', zIndex: 50, cursor: 'default' }}
-      />
+      {/* hover trigger zone removed */}
 
-      {/* ── sidebar overlay ── */}
+      {/* ── sidebar ── */}
       <div
         ref={sidebarRef}
-        onMouseLeave={hideSidebar}
         style={{
-          position: 'fixed', top: 0, left: 0, height: '100vh', width: 220, zIndex: 40,
+          flex: '0 0 220px',
+          width: 220,
+          minWidth: 220,
+          height: '100vh',
           background: 'rgba(12, 9, 32, 0.96)',
           backdropFilter: 'blur(20px)',
           borderRight: `1px solid ${C.border}`,
-          transform: sidebarVisible ? 'translateX(0)' : 'translateX(-100%)',
-          transition: 'transform 0.35s cubic-bezier(0.4, 0, 0.2, 1)',
           display: 'flex', flexDirection: 'column',
-          boxShadow: sidebarVisible ? '8px 0 40px rgba(0,0,0,0.6)' : 'none',
+          boxShadow: '8px 0 40px rgba(0,0,0,0.6)',
+          overflow: 'hidden',
+          flexShrink: 0,
         }}
       >
         <div style={{ padding: '28px 20px 24px', display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -504,7 +612,7 @@ export default function App() {
             return (
               <button
                 key={id}
-                onClick={() => { setActiveNav(id); setSidebarVisible(false) }}
+                onClick={() => { setActiveNav(id); /* sidebar stays visible */ }}
                 style={{
                   display: 'flex', alignItems: 'center', gap: 10,
                   width: '100%', borderRadius: 10, padding: '10px 12px',
@@ -535,16 +643,6 @@ export default function App() {
         </div>
       </div>
 
-      {/* ── sidebar indicator tab ── */}
-      <div
-        onMouseEnter={showSidebar}
-        style={{
-          position: 'fixed', top: 32, left: 0, zIndex: 41,
-          width: 4, height: 48, borderRadius: '0 4px 4px 0',
-          background: sidebarVisible ? 'transparent' : `linear-gradient(to bottom, ${C.lime}, ${C.violet})`,
-          transition: 'all 0.3s ease', cursor: 'pointer',
-        }}
-      />
 
       {/* ── main content ── */}
       <div style={{ flex: 1, minWidth: 0, height: '100vh', overflowY: 'auto', paddingLeft: 16, paddingBottom: 32, boxSizing: 'border-box' }}>
@@ -604,10 +702,16 @@ export default function App() {
                     <p style={{ fontFamily: 'Outfit', fontWeight: 600, fontSize: 15, color: C.text, margin: 0 }}>Job Activity Throughput</p>
                     <p style={{ fontFamily: 'Outfit', fontSize: 12, color: C.muted, margin: '3px 0 0' }}>Jobs processed over time</p>
                   </div>
-                  <button onClick={() => setShowSubmit(!showSubmit)} style={{
-                    padding: '6px 12px', borderRadius: 8, background: C.lime + '10', border: `1px solid ${C.lime}40`,
-                    color: C.lime, fontFamily: 'Outfit', fontSize: 12, cursor: 'pointer', fontWeight: 500
-                  }}>+ Enqueue Job</button>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button onClick={() => setShowCreateModal(true)} style={{
+                      padding: '6px 14px', borderRadius: 8, background: C.lime, border: 'none',
+                      color: '#05030E', fontFamily: 'Outfit', fontSize: 12, cursor: 'pointer', fontWeight: 600
+                    }}>+ Create Task</button>
+                    <button onClick={() => setShowSubmit(!showSubmit)} style={{
+                      padding: '6px 12px', borderRadius: 8, background: C.lime + '10', border: `1px solid ${C.lime}40`,
+                      color: C.lime, fontFamily: 'Outfit', fontSize: 12, cursor: 'pointer', fontWeight: 500
+                    }}>Quick Enqueue</button>
+                  </div>
                 </div>
 
                 {showSubmit && (
@@ -751,27 +855,38 @@ export default function App() {
           {/* ── jobs table view ── */}
           {(activeNav === 'jobs' || activeNav === 'deadletter') && (
             <div style={{ background: C.s1, border: `1px solid ${C.border}`, borderRadius: 18, padding: '22px 24px' }}>
-              <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-                {["all", "running", "pending", "done", "failed", "retrying"].map(s => {
-                  const active = filter === s;
-                  return (
-                    <button key={s} onClick={() => setFilter(s)} style={{
-                      fontSize: 12, padding: "6px 14px", borderRadius: 20, cursor: "pointer", fontFamily: 'Outfit',
-                      border: active ? `1px solid ${C.lime}50` : `1px solid ${C.border}`,
-                      background: active ? `${C.lime}14` : 'transparent',
-                      color: active ? C.lime : C.muted, transition: "all .15s"
-                    }}>
-                      {s} {counts[s] ? <span style={{ opacity: .7, fontSize: 10, marginLeft: 4 }}>{counts[s]}</span> : ""}
-                    </button>
-                  );
-                })}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 10 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  {["all", "running", "pending", "done", "failed", "retrying", "cancelled"].map(s => {
+                    const active = filter === s;
+                    return (
+                      <button key={s} onClick={() => setFilter(s)} style={{
+                        fontSize: 12, padding: "6px 14px", borderRadius: 20, cursor: "pointer", fontFamily: 'Outfit',
+                        border: active ? `1px solid ${C.lime}50` : `1px solid ${C.border}`,
+                        background: active ? `${C.lime}14` : 'transparent',
+                        color: active ? C.lime : C.muted, transition: "all .15s"
+                      }}>
+                        {s} {counts[s] ? <span style={{ opacity: .7, fontSize: 10, marginLeft: 4 }}>{counts[s]}</span> : ""}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  onClick={() => setShowCreateModal(true)}
+                  style={{
+                    padding: '8px 16px', borderRadius: 8, background: C.lime, border: 'none',
+                    color: '#05030E', fontFamily: 'Outfit', fontSize: 13, cursor: 'pointer', fontWeight: 600
+                  }}
+                >
+                  + Create Task
+                </button>
               </div>
 
               <div style={{ overflowX: "auto" }}>
-                <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 600 }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 700 }}>
                   <thead>
                     <tr>
-                      {["ID", "Job", "Queue", "Worker", "Status", "Attempts", "Created"].map(h => (
+                      {["ID", "Task Name", "Priority / Queue", "Worker", "Status", "Attempts", "Duration", "Created", "Action"].map(h => (
                         <th key={h} style={{
                           textAlign: "left", padding: "12px",
                           color: C.muted, fontWeight: 400, fontSize: 10, fontFamily: 'JetBrains Mono',
@@ -782,26 +897,71 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {(activeNav === 'deadletter' ? deadletter : filtered).map(job => (
-                      <tr key={job.id}
-                        onClick={() => setSelected(selected?.id === job.id ? null : job)}
-                        style={{
-                          borderBottom: `1px solid ${C.border}`, cursor: "pointer",
-                          background: selected?.id === job.id ? C.s2 : "transparent",
-                          transition: "background .1s"
-                        }}
-                        onMouseEnter={e => { if (selected?.id !== job.id) e.currentTarget.style.background = C.s2; }}
-                        onMouseLeave={e => { if (selected?.id !== job.id) e.currentTarget.style.background = "transparent"; }}
-                      >
-                        <td style={{ padding: "12px", fontFamily: "JetBrains Mono", fontSize: 11, color: C.subtle }}>{job.id.slice(0, 8)}</td>
-                        <td style={{ padding: "12px", fontFamily: "Outfit", fontSize: 13, color: C.text, fontWeight: 500 }}>{job.name}</td>
-                        <td style={{ padding: "12px" }}><QueueBadge queue={job.queue} /></td>
-                        <td style={{ padding: "12px", fontFamily: "JetBrains Mono", fontSize: 11, color: C.subtle }}>{job.worker_id ? job.worker_id.slice(0, 8) : "—"}</td>
-                        <td style={{ padding: "12px" }}><StatusPill status={job.status} /></td>
-                        <td style={{ padding: "12px", color: C.muted, fontSize: 12 }}>{job.attempts || 0}</td>
-                        <td style={{ padding: "12px", color: C.muted, fontSize: 11, fontFamily: 'JetBrains Mono' }}>{new Date(job.created_at).toLocaleTimeString()}</td>
-                      </tr>
-                    ))}
+                    {(activeNav === 'deadletter' ? deadletter : filtered).map(job => {
+                      const durationMs = job.updated_at && job.created_at
+                        ? Math.max(0, new Date(job.updated_at) - new Date(job.created_at))
+                        : null;
+                      const durationStr = durationMs !== null
+                        ? (durationMs > 1000 ? `${(durationMs / 1000).toFixed(1)}s` : `${durationMs}ms`)
+                        : "—";
+
+                      return (
+                        <tr key={job.id}
+                          onClick={() => setSelected(selected?.id === job.id ? null : job)}
+                          style={{
+                            borderBottom: `1px solid ${C.border}`, cursor: "pointer",
+                            background: selected?.id === job.id ? C.s2 : "transparent",
+                            transition: "background .1s"
+                          }}
+                          onMouseEnter={e => { if (selected?.id !== job.id) e.currentTarget.style.background = C.s2; }}
+                          onMouseLeave={e => { if (selected?.id !== job.id) e.currentTarget.style.background = "transparent"; }}
+                        >
+                          <td style={{ padding: "12px", fontFamily: "JetBrains Mono", fontSize: 11, color: C.subtle }}>{job.id.slice(0, 8)}</td>
+                          <td style={{ padding: "12px", fontFamily: "Outfit", fontSize: 13, color: C.text, fontWeight: 500 }}>
+                            <div>{job.name}</div>
+                            {job.description && <div style={{ fontSize: 11, color: C.muted }}>{job.description}</div>}
+                          </td>
+                          <td style={{ padding: "12px" }}>
+                            <QueueBadge queue={job.queue} />
+                          </td>
+                          <td style={{ padding: "12px", fontFamily: "JetBrains Mono", fontSize: 11, color: C.subtle }}>
+                            {job.worker_id ? job.worker_id.slice(0, 8) : "—"}
+                          </td>
+                          <td style={{ padding: "12px" }}><StatusPill status={job.status} /></td>
+                          <td style={{ padding: "12px", color: C.muted, fontSize: 12 }}>{job.attempts || 0}</td>
+                          <td style={{ padding: "12px", color: C.subtle, fontSize: 11, fontFamily: 'JetBrains Mono' }}>
+                            {job.status === 'done' || job.status === 'failed' ? durationStr : (job.status === 'running' ? 'running...' : '—')}
+                          </td>
+                          <td style={{ padding: "12px", color: C.muted, fontSize: 11, fontFamily: 'JetBrains Mono' }}>{new Date(job.created_at).toLocaleTimeString()}</td>
+                          <td style={{ padding: "12px" }} onClick={e => e.stopPropagation()}>
+                            {(job.status === 'pending' || job.status === 'retrying') && (
+                              <button
+                                onClick={() => cancelJob(job.id)}
+                                style={{
+                                  padding: '4px 8px', borderRadius: 6, background: C.pink + '15',
+                                  border: `1px solid ${C.pink}40`, color: C.pink, fontFamily: 'Outfit',
+                                  fontSize: 11, cursor: 'pointer', fontWeight: 500
+                                }}
+                              >
+                                Cancel
+                              </button>
+                            )}
+                            {(job.status === 'failed' || job.status === 'cancelled') && (
+                              <button
+                                onClick={() => requeueJob(job.id)}
+                                style={{
+                                  padding: '4px 8px', borderRadius: 6, background: C.lime + '15',
+                                  border: `1px solid ${C.lime}40`, color: C.lime, fontFamily: 'Outfit',
+                                  fontSize: 11, cursor: 'pointer', fontWeight: 500
+                                }}
+                              >
+                                Retry
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -812,14 +972,24 @@ export default function App() {
                   background: C.s2, animation: "slideDown .15s ease"
                 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12 }}>
-                    <span style={{ fontFamily: "JetBrains Mono", fontSize: 12, color: C.subtle }}>{selected.id}</span>
+                    <div>
+                      <span style={{ fontFamily: "JetBrains Mono", fontSize: 12, color: C.subtle }}>Task ID: {selected.id}</span>
+                      {selected.description && (
+                        <p style={{ fontFamily: 'Outfit', fontSize: 13, color: C.text, margin: '4px 0 0' }}>{selected.description}</p>
+                      )}
+                    </div>
                     <button onClick={() => setSelected(null)} style={{ border: "none", background: "none", cursor: "pointer", color: C.muted, fontSize: 18 }}>✕</button>
                   </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 16, marginBottom: 16 }}>
-                    {[["Name", selected.name], ["Queue", selected.queue], ["Status", selected.status],
-                    ["Attempts", `${selected.attempts || 0}/${selected.max_attempts || 5}`],
-                    ["Worker", selected.worker_id || "—"],
-                    ["Updated", new Date(selected.updated_at).toLocaleTimeString()]
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 14, marginBottom: 16 }}>
+                    {[
+                      ["Name", selected.name],
+                      ["Priority / Queue", `${selected.priority || selected.queue} (${selected.queue})`],
+                      ["Status", selected.status],
+                      ["Attempts", `${selected.attempts || 0}/${selected.max_attempts || 5}`],
+                      ["Worker", selected.worker_id || "—"],
+                      ["Created", new Date(selected.created_at).toLocaleTimeString()],
+                      ["Updated", new Date(selected.updated_at).toLocaleTimeString()],
+                      ["Duration", selected.updated_at && selected.created_at ? `${Math.max(0, new Date(selected.updated_at) - new Date(selected.created_at))}ms` : "—"],
                     ].map(([k, v]) => (
                       <div key={k}>
                         <div style={{ fontSize: 10, color: C.muted, marginBottom: 4, textTransform: "uppercase", fontFamily: 'JetBrains Mono' }}>{k}</div>
@@ -827,23 +997,41 @@ export default function App() {
                       </div>
                     ))}
                   </div>
+
+                  {selected.run_at && (
+                    <div style={{ fontSize: 12, color: C.amber, fontFamily: 'JetBrains Mono', marginBottom: 12 }}>
+                      Scheduled Run Time: {new Date(selected.run_at).toLocaleString()}
+                    </div>
+                  )}
+
                   {selected.error && (
                     <div style={{ background: C.pink + '10', border: `1px solid ${C.pink}40`, borderRadius: 8, padding: "12px", marginBottom: 12, fontSize: 13, color: C.pink, fontFamily: 'Outfit' }}>
-                      {selected.error}
+                      <strong>Error:</strong> {selected.error}
                     </div>
                   )}
                   {selected.payload && (
-                    <pre style={{ background: C.bg, border: `1px solid ${C.border}`, color: C.subtle, borderRadius: 8, padding: 16, fontSize: 12, overflow: "auto", margin: 0, fontFamily: 'JetBrains Mono' }}>
-                      {JSON.stringify(selected.payload, null, 2)}
-                    </pre>
+                    <div>
+                      <div style={{ fontSize: 10, color: C.muted, marginBottom: 6, textTransform: "uppercase", fontFamily: 'JetBrains Mono' }}>Payload Parameters</div>
+                      <pre style={{ background: C.bg, border: `1px solid ${C.border}`, color: C.subtle, borderRadius: 8, padding: 16, fontSize: 12, overflow: "auto", margin: 0, fontFamily: 'JetBrains Mono' }}>
+                        {JSON.stringify(selected.payload, null, 2)}
+                      </pre>
+                    </div>
                   )}
 
-                  {activeNav === 'deadletter' && (
-                    <button onClick={() => requeueJob(selected.id)} style={{
-                      marginTop: 16, fontSize: 12, padding: "8px 16px", borderRadius: 8, fontFamily: 'Outfit',
-                      border: `1px solid ${C.border}`, background: C.bg, color: C.text, cursor: "pointer"
-                    }}>↻ Requeue Job</button>
-                  )}
+                  <div style={{ display: 'flex', gap: 10, marginTop: 16 }}>
+                    {(selected.status === 'pending' || selected.status === 'retrying') && (
+                      <button onClick={() => cancelJob(selected.id)} style={{
+                        fontSize: 12, padding: "8px 16px", borderRadius: 8, fontFamily: 'Outfit',
+                        border: `1px solid ${C.pink}40`, background: C.pink + '15', color: C.pink, cursor: "pointer", fontWeight: 600
+                      }}>✕ Cancel Task</button>
+                    )}
+                    {(selected.status === 'failed' || selected.status === 'cancelled') && (
+                      <button onClick={() => requeueJob(selected.id)} style={{
+                        fontSize: 12, padding: "8px 16px", borderRadius: 8, fontFamily: 'Outfit',
+                        border: `1px solid ${C.lime}40`, background: C.lime + '15', color: C.lime, cursor: "pointer", fontWeight: 600
+                      }}>↻ Retry / Requeue Task</button>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -1638,6 +1826,161 @@ export default function App() {
         </div>
       </div>
 
+
+      {/* ── CREATE CUSTOM TASK MODAL ── */}
+      {showCreateModal && (
+        <div style={{
+          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
+          background: 'rgba(5, 3, 14, 0.85)', backdropFilter: 'blur(8px)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          zIndex: 100, padding: 20
+        }}>
+          <div style={{
+            background: C.s1, border: `1px solid ${C.border}`, borderRadius: 16,
+            width: '100%', maxWidth: 640, maxHeight: '90vh', overflowY: 'auto',
+            boxShadow: '0 24px 60px rgba(0,0,0,0.8)', padding: 24, display: 'flex', flexDirection: 'column', gap: 16
+          }}>
+            {/* Header */}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div>
+                <h2 style={{ fontFamily: 'Outfit', fontWeight: 700, fontSize: 18, color: C.text, margin: 0 }}>Create Custom Task</h2>
+                <p style={{ fontFamily: 'Outfit', fontSize: 12, color: C.muted, margin: '4px 0 0' }}>Configure, schedule, and dispatch a task directly to the TaskQueue engine</p>
+              </div>
+              <button onClick={() => setShowCreateModal(false)} style={{ background: 'none', border: 'none', color: C.muted, cursor: 'pointer', fontSize: 20 }}>✕</button>
+            </div>
+
+            {/* Grid Inputs */}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
+              <div>
+                <label style={{ fontSize: 11, fontFamily: 'JetBrains Mono', color: C.subtle, textTransform: 'uppercase', marginBottom: 6, display: 'block' }}>Task Name *</label>
+                <input
+                  style={inputStyle}
+                  placeholder="e.g. process_daily_batch"
+                  value={taskName}
+                  onChange={e => setTaskName(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label style={{ fontSize: 11, fontFamily: 'JetBrains Mono', color: C.subtle, textTransform: 'uppercase', marginBottom: 6, display: 'block' }}>Task Handler / Type</label>
+                <select
+                  style={{ ...selectStyle, width: '100%', padding: '8px 12px' }}
+                  value={taskType}
+                  onChange={e => onTaskTypeChange(e.target.value)}
+                >
+                  {JOB_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+                </select>
+              </div>
+
+              <div style={{ gridColumn: 'span 2' }}>
+                <label style={{ fontSize: 11, fontFamily: 'JetBrains Mono', color: C.subtle, textTransform: 'uppercase', marginBottom: 6, display: 'block' }}>Description (Optional)</label>
+                <input
+                  style={inputStyle}
+                  placeholder="Brief description of the task purpose"
+                  value={taskDescription}
+                  onChange={e => setTaskDescription(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label style={{ fontSize: 11, fontFamily: 'JetBrains Mono', color: C.subtle, textTransform: 'uppercase', marginBottom: 6, display: 'block' }}>Priority / Queue</label>
+                <select
+                  style={{ ...selectStyle, width: '100%', padding: '8px 12px' }}
+                  value={taskPriority}
+                  onChange={e => setTaskPriority(e.target.value)}
+                >
+                  <option value="high">High Priority (queue:high)</option>
+                  <option value="default">Default Priority (queue:default)</option>
+                  <option value="low">Low Priority (queue:low)</option>
+                </select>
+              </div>
+
+              <div>
+                <label style={{ fontSize: 11, fontFamily: 'JetBrains Mono', color: C.subtle, textTransform: 'uppercase', marginBottom: 6, display: 'block' }}>Batch Count</label>
+                <select
+                  style={{ ...selectStyle, width: '100%', padding: '8px 12px' }}
+                  value={taskCount}
+                  onChange={e => setTaskCount(e.target.value)}
+                >
+                  <option value="1">1 Task</option>
+                  <option value="5">5 Tasks</option>
+                  <option value="10">10 Tasks</option>
+                  <option value="25">25 Tasks</option>
+                  <option value="50">50 Tasks</option>
+                </select>
+              </div>
+
+              <div>
+                <label style={{ fontSize: 11, fontFamily: 'JetBrains Mono', color: C.subtle, textTransform: 'uppercase', marginBottom: 6, display: 'block' }}>Delay (Seconds)</label>
+                <select
+                  style={{ ...selectStyle, width: '100%', padding: '8px 12px' }}
+                  value={taskDelaySeconds}
+                  onChange={e => { setTaskDelaySeconds(e.target.value); setTaskScheduledAt(""); }}
+                >
+                  <option value="0">Immediate (0s)</option>
+                  <option value="5">5 seconds</option>
+                  <option value="10">10 seconds</option>
+                  <option value="30">30 seconds</option>
+                  <option value="60">1 minute</option>
+                </select>
+              </div>
+
+              <div>
+                <label style={{ fontSize: 11, fontFamily: 'JetBrains Mono', color: C.subtle, textTransform: 'uppercase', marginBottom: 6, display: 'block' }}>Or Specific Scheduled Time</label>
+                <input
+                  type="datetime-local"
+                  style={inputStyle}
+                  value={taskScheduledAt}
+                  onChange={e => { setTaskScheduledAt(e.target.value); setTaskDelaySeconds("0"); }}
+                />
+              </div>
+
+              <div style={{ gridColumn: 'span 2' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <label style={{ fontSize: 11, fontFamily: 'JetBrains Mono', color: C.subtle, textTransform: 'uppercase' }}>Payload / Parameters (JSON)</label>
+                  <span style={{ fontSize: 11, color: C.muted, fontFamily: 'Outfit' }}>Valid JSON required</span>
+                </div>
+                <textarea
+                  rows={5}
+                  value={taskPayload}
+                  onChange={e => setTaskPayload(e.target.value)}
+                  style={{
+                    ...inputStyle,
+                    fontFamily: 'JetBrains Mono',
+                    fontSize: 12,
+                    resize: 'vertical',
+                    lineHeight: 1.5,
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* Actions */}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 12, marginTop: 8 }}>
+              <button
+                onClick={() => setShowCreateModal(false)}
+                style={{
+                  padding: '8px 16px', borderRadius: 8, background: 'transparent',
+                  border: `1px solid ${C.border}`, color: C.muted, fontFamily: 'Outfit',
+                  fontSize: 13, cursor: 'pointer'
+                }}
+              >Cancel</button>
+              <button
+                onClick={handleCreateCustomTask}
+                disabled={taskSubmitting}
+                style={{
+                  padding: '8px 20px', borderRadius: 8, background: C.lime,
+                  border: 'none', color: '#05030E', fontFamily: 'Outfit',
+                  fontSize: 13, fontWeight: 600, cursor: taskSubmitting ? 'not-allowed' : 'pointer',
+                  opacity: taskSubmitting ? 0.7 : 1
+                }}
+              >
+                {taskSubmitting ? 'Submitting...' : '✓ Submit Task'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Toast */}
       {toast && (

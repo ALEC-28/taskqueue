@@ -175,7 +175,7 @@ async function updateClientStatusAndStats(clientId, { status = null, incrementFa
 async function findReplacementClient(excludeClientId = null, requirements = {}) {
   let sql = `
     SELECT * FROM fl_clients
-    WHERE status = 'available'
+    WHERE status IN ('available', 'active')
       AND last_heartbeat >= now() - interval '30 seconds'
   `;
   const params = [];

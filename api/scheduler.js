@@ -1,12 +1,13 @@
 const { query } = require('./db');
 const { enqueue } = require('./queue');
 const { detectStaleClients, findReplacementClient } = require('./flClient');
+const { broadcastJobUpdate } = require('./ws');
 
 // Runs every 5s — finds pending jobs whose run_at has passed and pushes them to Redis
 async function pollDelayedJobs() {
   try {
     const dueJobs = await query(`
-      SELECT id, queue FROM jobs
+      SELECT id, name, queue, status, attempts, payload FROM jobs
       WHERE status = 'pending'
         AND run_at IS NOT NULL
         AND run_at <= now()
@@ -15,8 +16,9 @@ async function pollDelayedJobs() {
 
     for (const job of dueJobs) {
       // Clear run_at so we don't re-enqueue on next poll
-      await query(`UPDATE jobs SET run_at = NULL WHERE id = $1`, [job.id]);
+      const [updated] = await query(`UPDATE jobs SET run_at = NULL, updated_at = now() WHERE id = $1 RETURNING *`, [job.id]);
       await enqueue(job.queue, job.id);
+      if (updated) broadcastJobUpdate(updated);
       console.log(`[scheduler] ⏰ delayed job ${job.id.slice(0,8)}… due — enqueued to ${job.queue}`);
     }
   } catch (err) {

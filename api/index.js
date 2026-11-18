@@ -9,54 +9,88 @@ app.use(cors());
 app.use(express.json());
 
 app.post('/jobs', async (req, res) => {
-  const { name, queue = 'default', payload = {}, max_attempts = 5 } = req.body;
-  const delay_seconds = parseInt(req.body.delay_seconds || 0, 10);
+  const {
+    name,
+    task_type,
+    description = '',
+    priority = 'default',
+    max_attempts = 5,
+  } = req.body;
 
-  if (!name) {
-    return res.status(400).json({ error: 'name is required' });
+  let queue = req.body.queue;
+  if (!queue) {
+    if (priority === 'high') queue = 'high';
+    else if (priority === 'low') queue = 'low';
+    else queue = 'default';
   }
 
-  const count = parseInt(req.body.count || 1, 10);
-  if (count > 1) {
-    const batchCount = Math.min(count, 100);
+  // Validate queue
+  if (!['high', 'default', 'low'].includes(queue)) {
+    queue = 'default';
+  }
+
+  if (!name || typeof name !== 'string' || !name.trim()) {
+    return res.status(400).json({ error: 'Task name is required' });
+  }
+
+  // Parse and validate payload
+  let payload = req.body.payload || {};
+  if (typeof payload === 'string') {
     try {
-      const createdJobs = [];
-      for (let i = 0; i < batchCount; i++) {
-        const [job] = await query(
-          `INSERT INTO jobs (name, queue, payload, max_attempts, run_at)
-           VALUES ($1, $2, $3, $4, now() + ($5 || ' seconds')::interval)
-           RETURNING id, name, queue, status, created_at, run_at`,
-          [name, queue, JSON.stringify(payload), max_attempts, delay_seconds]
-        );
-        if (delay_seconds === 0) await enqueue(queue, job.id);
-        broadcastJobUpdate(job);
-        createdJobs.push(job);
-      }
-      console.log(`[api] batch jobs created: ${createdJobs.length} x ${name} in ${queue}`);
-      return res.status(201).json({ ok: true, count: createdJobs.length, jobs: createdJobs });
-    } catch (err) {
-      console.error('[api] POST /jobs batch error:', err.message);
-      return res.status(500).json({ error: 'failed to create batch jobs' });
+      payload = JSON.parse(payload);
+    } catch (e) {
+      return res.status(400).json({ error: 'Payload must be valid JSON: ' + e.message });
+    }
+  } else if (typeof payload !== 'object' || payload === null) {
+    return res.status(400).json({ error: 'Payload must be a valid JSON object' });
+  }
+
+  if (task_type) payload.task_type = task_type;
+  if (description) payload.description = description;
+
+  let delay_seconds = 0;
+  if (req.body.scheduled_at) {
+    const scheduledTime = new Date(req.body.scheduled_at).getTime();
+    if (isNaN(scheduledTime)) {
+      return res.status(400).json({ error: 'Invalid scheduled_at date format' });
+    }
+    delay_seconds = Math.max(0, Math.ceil((scheduledTime - Date.now()) / 1000));
+    payload.scheduled_at = new Date(scheduledTime).toISOString();
+  } else if (req.body.delay_seconds !== undefined) {
+    delay_seconds = Math.max(0, parseInt(req.body.delay_seconds, 10) || 0);
+    if (delay_seconds > 0) {
+      payload.scheduled_at = new Date(Date.now() + delay_seconds * 1000).toISOString();
     }
   }
 
+  const count = Math.min(Math.max(parseInt(req.body.count || 1, 10), 1), 100);
+
   try {
-    const [job] = await query(
-      `INSERT INTO jobs (name, queue, payload, max_attempts, run_at)
-       VALUES ($1, $2, $3, $4, now() + ($5 || ' seconds')::interval)
-       RETURNING id, name, queue, status, created_at, run_at`,
-      [name, queue, JSON.stringify(payload), max_attempts, delay_seconds]
-    );
+    const createdJobs = [];
+    for (let i = 0; i < count; i++) {
+      const [job] = await query(
+        `INSERT INTO jobs (name, queue, payload, max_attempts, description, priority, run_at)
+         VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $7::int > 0 THEN now() + ($7 || ' seconds')::interval ELSE now() END)
+         RETURNING id, name, queue, status, created_at, run_at, description, priority, payload, attempts, max_attempts, worker_id, error, updated_at`,
+        [name.trim(), queue, JSON.stringify(payload), max_attempts, description, priority, delay_seconds]
+      );
+      if (delay_seconds === 0) {
+        await enqueue(queue, job.id);
+      } else {
+        console.log(`[api] delayed job ${job.id} scheduled in ${delay_seconds}s`);
+      }
+      broadcastJobUpdate(job);
+      createdJobs.push(job);
+    }
 
-    if (delay_seconds === 0) await enqueue(queue, job.id);
-    else console.log(`[api] delayed job ${job.id} scheduled in ${delay_seconds}s`);
-
-    console.log(`[api] job created: ${job.id} (${name})`);
-    broadcastJobUpdate(job);
-    res.status(201).json(job);
+    console.log(`[api] job(s) created: ${createdJobs.length} x ${name} in ${queue}`);
+    if (count > 1) {
+      return res.status(201).json({ ok: true, count: createdJobs.length, jobs: createdJobs });
+    }
+    res.status(201).json(createdJobs[0]);
   } catch (err) {
     console.error('[api] POST /jobs error:', err.message);
-    res.status(500).json({ error: 'failed to create job' });
+    res.status(500).json({ error: 'failed to create job: ' + err.message });
   }
 });
 
@@ -75,7 +109,7 @@ app.post('/jobs/bulk', async (req, res) => {
       const [job] = await query(
         `INSERT INTO jobs (name, queue, payload, max_attempts, run_at)
          VALUES ($1, $2, $3, $4, now() + ($5 || ' seconds')::interval)
-         RETURNING id, name, queue, status, created_at, run_at`,
+         RETURNING id, name, queue, status, created_at, run_at, description, priority, payload, attempts, max_attempts, worker_id, error, updated_at`,
         [name, queue, JSON.stringify(payload), max_attempts, delay_seconds]
       );
       if (delay_seconds === 0) await enqueue(queue, job.id);
@@ -95,7 +129,7 @@ app.get('/jobs/:id', async (req, res) => {
   try {
     const [job] = await query(
       `SELECT id, name, queue, status, attempts, max_attempts,
-              error, worker_id, payload, created_at, updated_at
+              error, worker_id, payload, description, priority, run_at, created_at, updated_at
        FROM jobs WHERE id = $1`,
       [req.params.id]
     );
@@ -110,15 +144,15 @@ app.get('/jobs/:id', async (req, res) => {
 
 app.get('/jobs', async (req, res) => {
   try {
-    const { status, queue, limit = 50 } = req.query;
-    let sql = `SELECT id, name, queue, status, attempts, created_at, updated_at
+    const { status, queue, limit = 200 } = req.query;
+    let sql = `SELECT id, name, queue, status, attempts, max_attempts, worker_id, error, description, priority, payload, run_at, created_at, updated_at
                FROM jobs WHERE 1=1`;
     const params = [];
 
     if (status) { params.push(status); sql += ` AND status = $${params.length}`; }
     if (queue) { params.push(queue); sql += ` AND queue  = $${params.length}`; }
 
-    params.push(parseInt(limit));
+    params.push(parseInt(limit, 10));
     sql += ` ORDER BY created_at DESC LIMIT $${params.length}`;
 
     const jobs = await query(sql, params);
@@ -126,6 +160,31 @@ app.get('/jobs', async (req, res) => {
   } catch (err) {
     console.error('[api] GET /jobs error:', err.message);
     res.status(500).json({ error: 'failed to list jobs' });
+  }
+});
+
+app.post('/jobs/:id/cancel', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const [job] = await query(
+      `UPDATE jobs
+       SET status = 'cancelled', error = 'Cancelled by user', updated_at = now()
+       WHERE id = $1 AND status IN ('pending', 'retrying')
+       RETURNING *`,
+      [id]
+    );
+    if (!job) {
+      const [existing] = await query('SELECT * FROM jobs WHERE id = $1', [id]);
+      if (!existing) return res.status(404).json({ error: 'job not found' });
+      return res.status(400).json({ error: `Cannot cancel job with status '${existing.status}'` });
+    }
+    await redis.lrem(`queue:${job.queue}`, 0, job.id);
+    broadcastJobUpdate(job);
+    console.log(`[api] job ${job.id} cancelled`);
+    res.json(job);
+  } catch (err) {
+    console.error('[api] POST /jobs/:id/cancel error:', err.message);
+    res.status(500).json({ error: 'failed to cancel job' });
   }
 });
 

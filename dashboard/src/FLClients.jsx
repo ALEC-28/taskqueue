@@ -11,7 +11,7 @@ import {
 } from './lib/clientScoring';
 import { clientRepository } from './lib/repositories/clientRepository';
 import { parseCSV, validateAndParseClientRows, downloadCSVTemplate, exportRankedClientsToCSV } from './lib/excelUtils';
-import { selectClients } from './lib/api';
+import { selectClients, fetchClients, USE_MOCK } from './lib/api';
 import './flTheme.css';
 
 export default function FLClients({ onToast }) {
@@ -36,7 +36,12 @@ export default function FLClients({ onToast }) {
     async function init() {
       try {
         setLoading(true);
-        const data = await clientRepository.getClients();
+        let data;
+        if (USE_MOCK) {
+          data = await clientRepository.getClients();
+        } else {
+          data = await fetchClients();
+        }
         setClients(data);
       } catch (err) {
         onToast?.(`Failed to load clients: ${err.message}`, 'error');

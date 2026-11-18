@@ -3,34 +3,46 @@ const Redis = require('ioredis');
 const http = require('http');
 const { Pool } = require('pg');
 const os = require('os');
+const { findReplacementClient } = require('../api/flClient');
 
 // ── Connections ────────────────────────────────────────────
-const redis = new Redis({
+const redisConfig = {
   host: process.env.REDIS_HOST || 'localhost',
-  port: process.env.REDIS_PORT || 6379,
+  port: parseInt(process.env.REDIS_PORT || '6379', 10),
   retryStrategy: (times) => Math.min(times * 200, 2000),
-});
+  maxRetriesPerRequest: null,
+};
 
+// 1. Dedicated non-blocking Redis connection for heartbeats, presence, and enqueuing
+const redisClient = new Redis(redisConfig);
+redisClient.on('connect', () => console.log('[worker:redisClient] connected'));
+redisClient.on('error', (err) => console.error('[worker:redisClient] error:', err.message));
+
+// 2. Dedicated blocking Redis connection solely for BRPOP
+const redisBlocking = new Redis(redisConfig);
+redisBlocking.on('connect', () => console.log('[worker:redisBlocking] connected'));
+redisBlocking.on('error', (err) => console.error('[worker:redisBlocking] error:', err.message));
+
+// 3. PostgreSQL connection pool
 const db = new Pool({
   host: process.env.POSTGRES_HOST || 'localhost',
-  port: process.env.POSTGRES_PORT || 55432,
+  port: parseInt(process.env.POSTGRES_PORT || '55432', 10),
   database: process.env.POSTGRES_DB || 'taskqueue',
   user: process.env.POSTGRES_USER || 'admin',
   password: process.env.POSTGRES_PASS || 'secret',
 });
-
-const redisScheduler = new Redis({
-  host: process.env.REDIS_HOST || 'localhost',
-  port: process.env.REDIS_PORT || 6379,
-  retryStrategy: (times) => Math.min(times * 200, 2000),
-});
+db.on('error', (err) => console.error('[worker:db] unexpected error:', err.message));
 
 const WORKER_ID = `${os.hostname()}-${process.pid}`;
 const QUEUES = ['queue:high', 'queue:default', 'queue:low'];
 const HEARTBEAT_INTERVAL = 10_000; // ping every 10s
-const HEARTBEAT_TTL = 35;     // Redis key expires after 35s
-const STALE_THRESHOLD = 30;     // jobs with no heartbeat for 30s get requeued
+const HEARTBEAT_TTL = 35;          // Redis key expires after 35s
+const STALE_THRESHOLD = 30;        // jobs with no heartbeat for 30s get requeued
 const SCHEDULER_INTERVAL = 30_000; // check for stale jobs every 30s
+
+let isShuttingDown = false;
+let presenceTimer = null;
+let schedulerTimer = null;
 
 console.log(`[worker] starting — id: ${WORKER_ID}`);
 console.log(`[worker] listening on queues: ${QUEUES.join(', ')}`);
@@ -104,10 +116,10 @@ const handlers = {
   },
 };
 
-
-// ── Heartbeat ──────────────────────────────────────────────
+// ── Heartbeat & Presence ───────────────────────────────────
 // Worker Process Presence Heartbeat
 // Registers presence in Redis every 5s so API and Dashboard know this worker is active.
+// Uses dedicated redisClient so it is NEVER blocked by redisBlocking BRPOP.
 const PRESENCE_TTL = 15;
 const PRESENCE_INTERVAL = 5000;
 
@@ -116,6 +128,7 @@ function startWorkerPresence() {
   const startTime = new Date().toISOString();
 
   const ping = async () => {
+    if (isShuttingDown) return;
     try {
       const data = JSON.stringify({
         worker_id: WORKER_ID,
@@ -124,36 +137,26 @@ function startWorkerPresence() {
         started_at: startTime,
         last_ping: new Date().toISOString(),
         queues: QUEUES,
-        status: 'online'
+        status: 'online',
       });
-      await redis.setex(key, PRESENCE_TTL, data);
-      await redis.sadd('active_workers_set', WORKER_ID);
+      await redisClient.setex(key, PRESENCE_TTL, data);
+      await redisClient.sadd('active_workers_set', WORKER_ID);
     } catch (err) {
       console.error('[worker-presence] ping error:', err.message);
     }
   };
 
   ping();
-  setInterval(ping, PRESENCE_INTERVAL);
-
-  const cleanup = async () => {
-    try {
-      await redis.del(key);
-      await redis.srem('active_workers_set', WORKER_ID);
-    } catch (e) {}
-  };
-
-  process.on('SIGINT', async () => { await cleanup(); process.exit(0); });
-  process.on('SIGTERM', async () => { await cleanup(); process.exit(0); });
+  presenceTimer = setInterval(ping, PRESENCE_INTERVAL);
 }
 
-// While a job is running, ping Redis every 10s so the scheduler
-// knows this worker is alive. Key auto-expires after 35s.
+// While a job is running, ping Redis every 10s so the scheduler knows this worker is alive.
 function startHeartbeat(jobId) {
   const key = `heartbeat:${WORKER_ID}:${jobId}`;
   const interval = setInterval(async () => {
+    if (isShuttingDown) return;
     try {
-      await redis.setex(key, HEARTBEAT_TTL, Date.now());
+      await redisClient.setex(key, HEARTBEAT_TTL, Date.now());
       await db.query(`UPDATE jobs SET last_heartbeat = now() WHERE id = $1`, [jobId]);
       console.log(`[heartbeat] ♥ ${jobId.slice(0, 8)}…`);
     } catch (err) {
@@ -165,13 +168,13 @@ function startHeartbeat(jobId) {
 
 function stopHeartbeat({ key, interval }) {
   clearInterval(interval);
-  redis.del(key).catch(() => { });
+  redisClient.del(key).catch(() => {});
 }
 
 // ── Crash Recovery Scheduler ───────────────────────────────
-// Runs every 30s. Finds jobs stuck in 'running' with no heartbeat
-// for over 30s and requeues them automatically.
+// Runs every 30s. Finds jobs stuck in 'running' with no heartbeat for over 30s and requeues them.
 async function runScheduler() {
+  if (isShuttingDown) return;
   try {
     const { rows } = await db.query(`
       SELECT id, queue, attempts, max_attempts
@@ -196,7 +199,7 @@ async function runScheduler() {
           `UPDATE jobs SET status = 'pending', worker_id = NULL WHERE id = $1`,
           [job.id]
         );
-        await redisScheduler.lpush(`queue:${job.queue}`, job.id);
+        await redisClient.lpush(`queue:${job.queue}`, job.id);
         console.log(`[scheduler] ↩ requeued stale job ${job.id.slice(0, 8)}…`);
       }
     }
@@ -204,30 +207,6 @@ async function runScheduler() {
     console.error('[scheduler] error:', err.message);
   }
 }
-
-// ── Main Loop ──────────────────────────────────────────────
-async function run() {
-  // Start presence heartbeat
-  startWorkerPresence();
-
-  // Start the crash recovery scheduler
-  setTimeout(() => { runScheduler(); setInterval(runScheduler, SCHEDULER_INTERVAL); }, 2000);
-  console.log(`[scheduler] running every ${SCHEDULER_INTERVAL / 1000}s`);
-
-  while (true) {
-    try {
-      const result = await redis.brpop(...QUEUES, 0);
-      if (!result) continue;
-      const [_queueKey, jobId] = result;
-      await processJob(jobId);
-    } catch (err) {
-      console.error('[worker] loop error:', err.message);
-      await sleep(1000);
-    }
-  }
-}
-
-const { findReplacementClient } = require('../api/flClient');
 
 // ── Process a Single Job ───────────────────────────────────
 async function processJob(jobId) {
@@ -263,7 +242,7 @@ async function processJob(jobId) {
     stopHeartbeat(hb);
     const duration = Date.now() - start;
 
-    // Duplicate Execution Protection: verify job hasn't been completed or reassigned elsewhere while running
+    // Duplicate Execution Protection
     const { rows: currentJobRows } = await db.query(`SELECT status, worker_id, payload FROM jobs WHERE id = $1`, [jobId]);
     const currentJob = currentJobRows[0];
     if (!currentJob || currentJob.status === 'done') {
@@ -279,6 +258,7 @@ async function processJob(jobId) {
 
     await db.query(`UPDATE jobs SET status = 'done', error = NULL WHERE id = $1`, [jobId]);
     console.log(`[worker] ✓ job ${jobId.slice(0, 8)}… done in ${duration}ms`);
+
     // Notify workflow engine if this is a workflow step
     if (originalPayload._workflow_id) {
       notifyWorkflow(originalPayload._workflow_id, originalPayload._step_id, true, null);
@@ -298,11 +278,11 @@ async function processJob(jobId) {
       await db.query(
         `UPDATE fl_clients
          SET failure_count        = failure_count + 1,
-            total_rounds         = total_rounds + 1,
-            consecutive_failures = CASE WHEN consecutive_failures + 1 >= 3 THEN 0 ELSE consecutive_failures + 1 END,
-            cooldown_rounds_left = CASE WHEN consecutive_failures + 1 >= 3 THEN 2 ELSE cooldown_rounds_left END,
-            last_heartbeat       = now()
-        WHERE client_id = $1`
+             total_rounds         = total_rounds + 1,
+             consecutive_failures = CASE WHEN consecutive_failures + 1 >= 3 THEN 0 ELSE consecutive_failures + 1 END,
+             cooldown_rounds_left = CASE WHEN consecutive_failures + 1 >= 3 THEN 2 ELSE cooldown_rounds_left END,
+             last_heartbeat       = now()
+         WHERE client_id = $1`,
         [payload.client_id]
       );
 
@@ -324,7 +304,7 @@ async function processJob(jobId) {
         [JSON.stringify(newPayload), `Client ${payload.client_id} failed; reassigned to ${replacementClient.client_id}`, jobId]
       );
       // Re-enqueue for replacement client execution
-      await redis.lpush(`queue:${job.queue}`, jobId);
+      await redisClient.lpush(`queue:${job.queue}`, jobId);
     } else if (job.attempts >= job.max_attempts) {
       await db.query(
         `UPDATE jobs SET status = 'failed', error = $1 WHERE id = $2`,
@@ -341,22 +321,23 @@ async function processJob(jobId) {
       );
       console.log(`[worker] job ${jobId.slice(0, 8)}… retrying in ${backoffMs / 1000}s`);
       setTimeout(async () => {
-        await redis.lpush(`queue:${job.queue}`, jobId);
-        await db.query(`UPDATE jobs SET status = 'pending' WHERE id = $1`, [jobId]);
+        if (!isShuttingDown) {
+          await redisClient.lpush(`queue:${job.queue}`, jobId);
+          await db.query(`UPDATE jobs SET status = 'pending' WHERE id = $1`, [jobId]);
+        }
       }, backoffMs);
     }
   }
-
 }
 
-
 // ── Workflow Step Callback ─────────────────────────────────
-// Notify the API that a workflow step finished so it can advance the DAG
 function notifyWorkflow(workflowId, stepId, success, error) {
   const body = JSON.stringify({ workflow_id: workflowId, step_id: stepId, success, error });
   const req = http.request({
-    hostname: 'localhost', port: 3000,
-    path: '/internal/step-complete', method: 'POST',
+    hostname: 'localhost',
+    port: parseInt(process.env.PORT || '3000', 10),
+    path: '/internal/step-complete',
+    method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
   });
   req.on('error', (e) => console.error('[workflow] callback error:', e.message));
@@ -368,7 +349,70 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-process.on('SIGTERM', () => { console.log('[worker] shutting down'); process.exit(0); });
-process.on('SIGINT', () => { console.log('[worker] shutting down'); process.exit(0); });
+// ── Graceful Shutdown ──────────────────────────────────────
+async function cleanupAndExit(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`\n[worker] received ${signal} — shutting down gracefully...`);
+
+  if (presenceTimer) clearInterval(presenceTimer);
+  if (schedulerTimer) clearInterval(schedulerTimer);
+
+  try {
+    const key = `worker:presence:${WORKER_ID}`;
+    await redisClient.del(key);
+    await redisClient.srem('active_workers_set', WORKER_ID);
+    console.log('[worker] presence key and set registration cleaned up');
+  } catch (e) {
+    console.error('[worker] cleanup error:', e.message);
+  }
+
+  try {
+    redisBlocking.disconnect();
+    await redisClient.quit().catch(() => redisClient.disconnect());
+    await db.end();
+    console.log('[worker] database and redis connections closed');
+  } catch (e) {
+    console.error('[worker] connection close error:', e.message);
+  }
+
+  console.log('[worker] shutdown complete');
+  process.exit(0);
+}
+
+process.on('SIGINT', () => cleanupAndExit('SIGINT'));
+process.on('SIGTERM', () => cleanupAndExit('SIGTERM'));
+process.on('message', (msg) => {
+  if (msg === 'shutdown' || msg?.cmd === 'shutdown') cleanupAndExit('IPC_SHUTDOWN');
+});
+if (process.stdin && typeof process.stdin.on === 'function') {
+  process.stdin.on('data', (d) => {
+    if (d.toString().trim() === 'shutdown') cleanupAndExit('STDIN_SHUTDOWN');
+  });
+}
+
+// ── Main Loop ──────────────────────────────────────────────
+async function run() {
+  // Start presence heartbeat
+  startWorkerPresence();
+
+  // Start the crash recovery scheduler
+  schedulerTimer = setInterval(runScheduler, SCHEDULER_INTERVAL);
+  console.log(`[scheduler] running every ${SCHEDULER_INTERVAL / 1000}s`);
+
+  while (!isShuttingDown) {
+    try {
+      // redisBlocking is used SOLELY for BRPOP
+      const result = await redisBlocking.brpop(...QUEUES, 0);
+      if (!result || isShuttingDown) continue;
+      const [_queueKey, jobId] = result;
+      await processJob(jobId);
+    } catch (err) {
+      if (isShuttingDown) break;
+      console.error('[worker] loop error:', err.message);
+      await sleep(1000);
+    }
+  }
+}
 
 run();
