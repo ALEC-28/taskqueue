@@ -286,6 +286,188 @@ async function runAblation({ weight_configs = [], seeds = [42], rounds = 5, k = 
   }
 }
 
+const REAL_ROUND_TIMEOUT_MS = 180000;
+
+async function waitForRealRound(roundId) {
+  const start = Date.now();
+  while (Date.now() - start < REAL_ROUND_TIMEOUT_MS) {
+    const status = await syncRoundStatus(roundId);
+    if (status && (status.status === 'done' || status.status === 'failed')) {
+      return { timedOut: false, status: status.status, elapsed_ms: Date.now() - start };
+    }
+    const [row] = await query(`SELECT status FROM fl_rounds WHERE id = $1`, [roundId]);
+    if (row && ['done', 'failed'].includes(row.status)) {
+      return { timedOut: false, status: row.status, elapsed_ms: Date.now() - start };
+    }
+    await sleep(1000);
+  }
+  return { timedOut: true, status: 'failed', elapsed_ms: Date.now() - start };
+}
+
+function validateExperimentConfig(cfg = {}) {
+  const rounds = parseInt(cfg.rounds ?? 2, 10);
+  const k = parseInt(cfg.k ?? 3, 10);
+  const local_epochs = parseInt(cfg.local_epochs ?? 1, 10);
+  const batch_size = parseInt(cfg.batch_size ?? 64, 10);
+  const lr = parseFloat(cfg.lr ?? 0.01);
+  const mu = parseFloat(cfg.mu ?? 0.01);
+  const alpha = parseFloat(cfg.alpha ?? 0.5);
+  const fail_prob = parseFloat(cfg.fail_prob ?? 0);
+  const seed = cfg.seed !== undefined && cfg.seed !== null ? parseInt(cfg.seed, 10) : 42;
+  const algorithm = String(cfg.algorithm || 'fedavg').toLowerCase();
+  const strategy = String(cfg.strategy || 'intelligent').toLowerCase();
+  const distribution = String(cfg.distribution || 'non_iid').toLowerCase();
+  const dataset = String(cfg.dataset || 'pathmnist').toLowerCase();
+
+  if (isNaN(rounds) || rounds < 1 || rounds > 50) throw new Error('rounds must be between 1 and 50');
+  if (isNaN(k) || k < 1) throw new Error('k must be >= 1');
+  if (!['fedavg', 'fedprox'].includes(algorithm)) throw new Error("algorithm must be 'fedavg' or 'fedprox'");
+  if (!['intelligent', 'random', 'epsilon_greedy'].includes(strategy)) throw new Error("strategy must be 'intelligent', 'random', or 'epsilon_greedy'");
+  if (!['iid', 'non_iid'].includes(distribution)) throw new Error("distribution must be 'iid' or 'non_iid'");
+  if (isNaN(fail_prob) || fail_prob < 0 || fail_prob > 1) throw new Error('fail_prob must be between 0 and 1');
+
+  return {
+    name: cfg.name || `${algorithm.toUpperCase()} | ${strategy} | ${distribution} (${rounds}r, k=${k})`,
+    rounds, k, local_epochs, batch_size, lr, mu, alpha, fail_prob, seed,
+    algorithm, strategy, distribution, dataset,
+    weights: cfg.weights || DEFAULT_WEIGHTS,
+  };
+}
+
+async function executeMultiRoundExperiment(expId, cfg) {
+  const runId = `exp_${expId}`;
+  const roundResults = [];
+  let succeededRounds = 0;
+
+  try {
+    for (let r = 1; r <= cfg.rounds; r++) {
+      const roundStart = Date.now();
+      const existingRounds = await query(
+        `SELECT * FROM fl_rounds WHERE experiment_id = $1 AND round_number = $2 LIMIT 1`,
+        [expId, r]
+      );
+      let round = existingRounds[0];
+      if (!round) {
+        const created = await createAndRunRound({
+          round_number: r,
+          k: cfg.k,
+          strategy: cfg.strategy,
+          weights: cfg.weights,
+          fail_prob: cfg.fail_prob,
+          seed: cfg.seed,
+          algorithm: cfg.algorithm,
+          dataset: cfg.dataset,
+          distribution: cfg.distribution,
+          mu: cfg.mu,
+          local_epochs: cfg.local_epochs,
+          lr: cfg.lr,
+          batch_size: cfg.batch_size,
+          alpha: cfg.alpha,
+          run_id: runId,
+          experiment_id: expId,
+        });
+        round = created.round;
+      }
+
+      const waitRes = round.status === 'running' ? await waitForRealRound(round.id) : { status: round.status };
+      const [roundRow] = await query(`SELECT * FROM fl_rounds WHERE id = $1`, [round.id]);
+      const jobs = await query(
+        `SELECT status, attempts, payload FROM jobs WHERE name = 'fl_training' AND (payload->>'round_id') = $1`,
+        [round.id]
+      );
+
+      const doneJobs = jobs.filter(j => j.status === 'done');
+      const failedJobs = jobs.filter(j => j.status === 'failed');
+      const retries = jobs.reduce((s, j) => s + Math.max(0, (j.attempts || 1) - 1), 0);
+
+      if (roundRow?.status === 'done') succeededRounds++;
+
+      roundResults.push({
+        round_number: r,
+        round_id: round.id,
+        status: roundRow?.status || waitRes.status,
+        accuracy: roundRow?.accuracy ?? null,
+        loss: roundRow?.loss ?? null,
+        model_version: roundRow?.model_version ?? null,
+        total_samples: roundRow?.total_samples ?? null,
+        duration_ms: Date.now() - roundStart,
+        participating_clients: doneJobs.map(j => j.payload?.client_id).filter(Boolean),
+        successful_jobs: doneJobs.length,
+        failed_jobs: failedJobs.length,
+        retries,
+      });
+    }
+
+    const finalStatus = succeededRounds === cfg.rounds ? 'done' : (succeededRounds > 0 ? 'partial' : 'failed');
+    await query(
+      `UPDATE fl_experiments SET status = $1, results = $2, completed_at = now() WHERE id = $3`,
+      [finalStatus, JSON.stringify({ rounds: roundResults, succeeded_rounds: succeededRounds, total_rounds: cfg.rounds }), expId]
+    );
+  } catch (err) {
+    console.error(`[experiment] ${expId} failed:`, err.message);
+    await query(
+      `UPDATE fl_experiments SET status = 'failed', error = $1, results = $2, completed_at = now() WHERE id = $3`,
+      [err.message, JSON.stringify({ rounds: roundResults, succeeded_rounds: succeededRounds, total_rounds: cfg.rounds }), expId]
+    );
+  }
+}
+
+async function startMultiRoundExperiment(rawConfig) {
+  const cfg = validateExperimentConfig(rawConfig);
+  const [exp] = await query(
+    `INSERT INTO fl_experiments (name, config, status) VALUES ($1, $2, 'running') RETURNING *`,
+    [cfg.name, JSON.stringify(cfg)]
+  );
+  // Run sequentially in background
+  setImmediate(() => executeMultiRoundExperiment(exp.id, cfg));
+  return exp;
+}
+
+async function getExperiment(id) {
+  const [exp] = await query(`SELECT * FROM fl_experiments WHERE id = $1`, [id]);
+  return exp || null;
+}
+
+async function listExperiments(limit = 30) {
+  return query(`SELECT * FROM fl_experiments ORDER BY created_at DESC LIMIT $1`, [limit]);
+}
+
+async function recoverInterruptedExperiments() {
+  try {
+    const running = await query(`SELECT * FROM fl_experiments WHERE status = 'running'`);
+    for (const exp of running) {
+      const rounds = await query(
+        `SELECT * FROM fl_rounds WHERE experiment_id = $1 ORDER BY round_number ASC`,
+        [exp.id]
+      );
+      const totalRounds = exp.config?.rounds || rounds.length || 0;
+      const doneRounds = rounds.filter(r => r.status === 'done').length;
+      const allTerminal = rounds.length >= totalRounds && rounds.every(r => ['done', 'failed'].includes(r.status));
+      const hasRunningRound = rounds.some(r => r.status === 'running');
+
+      if (allTerminal && totalRounds > 0) {
+        const finalStatus = doneRounds === totalRounds ? 'done' : (doneRounds > 0 ? 'partial' : 'failed');
+        await query(
+          `UPDATE fl_experiments SET status = $1, completed_at = now() WHERE id = $2 AND status = 'running'`,
+          [finalStatus, exp.id]
+        );
+        console.log(`[experiment-recovery] Finalized experiment ${exp.id.slice(0, 8)} -> ${finalStatus}`);
+      } else if (hasRunningRound && exp.config) {
+        console.log(`[experiment-recovery] Resuming active experiment ${exp.id.slice(0, 8)}...`);
+        setImmediate(() => executeMultiRoundExperiment(exp.id, exp.config));
+      } else {
+        await query(
+          `UPDATE fl_experiments SET status = 'failed', error = 'Interrupted by API restart before completion', completed_at = now() WHERE id = $1 AND status = 'running'`,
+          [exp.id]
+        );
+        console.log(`[experiment-recovery] Marked orphaned experiment ${exp.id.slice(0, 8)} -> failed (interrupted by restart)`);
+      }
+    }
+  } catch (err) {
+    console.error('[experiment-recovery] error:', err.message);
+  }
+}
+
 module.exports = {
   runExperiment,
   runStrategy,
@@ -295,4 +477,8 @@ module.exports = {
   LAMBDA,
   MAX_ABLATION_RUNS,
   assertAblationCap,
+  startMultiRoundExperiment,
+  getExperiment,
+  listExperiments,
+  recoverInterruptedExperiments,
 };

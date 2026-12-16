@@ -3,12 +3,16 @@ const { WebSocketServer } = require('ws');
 let wss = null;
 
 function startWebSocketServer() {
-  wss = new WebSocketServer({ port: 3001 });
+  const port = parseInt(process.env.WS_PORT || '3001', 10);
+  wss = new WebSocketServer({ port });
+  wss.on('error', (err) => {
+    console.error('[ws] server error:', err.message);
+  });
   wss.on('connection', (ws) => {
     console.log('[ws] client connected');
     ws.on('close', () => console.log('[ws] client disconnected'));
   });
-  console.log('[ws] server listening on ws://localhost:3001');
+  console.log(`[ws] server listening on ws://localhost:${port}`);
 }
 
 // Broadcast a job update to all connected dashboard clients

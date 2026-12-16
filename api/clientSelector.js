@@ -138,9 +138,15 @@ async function selectClients({ strategy = 'intelligent', k = 3, weights = DEFAUL
 
   // Mark selected flag on all
   const selectedIds = new Set(selected.map(s => s.client_id));
+  const defaultRejectReason =
+    strategy === 'random'
+      ? 'not sampled in random draw'
+      : strategy === 'epsilon_greedy'
+        ? 'not selected in ε-greedy'
+        : 'not in top-k';
   scored.forEach(s => {
     s.selected = selectedIds.has(s.client_id);
-    s.reason = reason[s.client_id] || (isEligible(s._client) ? 'not in top-k' : 'ineligible');
+    s.reason = reason[s.client_id] || (isEligible(s._client) ? defaultRejectReason : 'ineligible');
   });
 
   // Persist to fl_round_clients if roundId provided

@@ -559,6 +559,7 @@ router.post('/select-preview', async (req, res, next) => {
         score:     s.total,
         breakdown: s.breakdown,
         selected:  s.selected,
+        eligible:  s.reason !== 'ineligible',
         reason:    s.reason,
       })),
     });

@@ -454,19 +454,60 @@ app.post('/jobs/:id/requeue', async (req, res) => {
 const { findReplacementClient } = require('./flClient');
 const { broadcastClientUpdate, broadcastEvent } = require('./ws');
 
+// ── Dataset Proxy Endpoints (MedMNIST PathMNIST) ───────────────────────────
+const FL_SERVICE_URL = process.env.FL_SERVICE_URL || 'http://127.0.0.1:8000';
+
+app.get('/fl/dataset-info', async (_req, res) => {
+  try {
+    const resp = await fetch(`${FL_SERVICE_URL}/fl/dataset-info`);
+    if (!resp.ok) {
+      return res.status(resp.status).json({ error: 'FL service returned ' + resp.status });
+    }
+    const data = await resp.json();
+    res.json(data);
+  } catch (err) {
+    res.status(502).json({ error: 'Failed to contact FL service: ' + err.message, dataset: 'PathMNIST', available: false });
+  }
+});
+
+app.get('/fl/dataset/samples', async (req, res) => {
+  try {
+    const url = new URL(`${FL_SERVICE_URL}/fl/dataset/samples`);
+    for (const [k, v] of Object.entries(req.query)) {
+      if (v !== undefined && v !== '') url.searchParams.set(k, String(v));
+    }
+    const resp = await fetch(url.toString());
+    const data = await resp.json();
+    res.status(resp.status).json(data);
+  } catch (err) {
+    res.status(502).json({ error: 'Failed to fetch samples: ' + err.message, samples: [] });
+  }
+});
+
+app.get('/fl/dataset/partition-preview', async (req, res) => {
+  try {
+    const url = new URL(`${FL_SERVICE_URL}/fl/dataset/partition-preview`);
+    for (const [k, v] of Object.entries(req.query)) {
+      if (v !== undefined) url.searchParams.set(k, String(v));
+    }
+    const resp = await fetch(url.toString());
+    const data = await resp.json();
+    res.status(resp.status).json(data);
+  } catch (err) {
+    res.status(502).json({ error: 'Failed to preview partitioning: ' + err.message });
+  }
+});
+
 app.get('/fl/status', async (req, res) => {
   try {
     const clients = await query(`SELECT status, count(*)::int FROM fl_clients GROUP BY status`);
     const jobs = await query(`SELECT status, count(*)::int FROM jobs WHERE name = 'fl_training' GROUP BY status`);
     const rounds = await query(`SELECT MAX((payload->>'fl_round')::int) as max_round FROM jobs WHERE name = 'fl_training'`);
 
-    const clientStats = { total: 0, available: 0, busy: 0, unhealthy: 0, offline: 0 };
+    const clientStats = { total: 0, active: 0, available: 0, busy: 0, unhealthy: 0, offline: 0, inactive: 0, blacklisted: 0 };
     clients.forEach(c => {
       clientStats.total += c.count;
-      if (c.status === 'available') clientStats.available = c.count;
-      else if (c.status === 'busy') clientStats.busy = c.count;
-      else if (c.status === 'unhealthy') clientStats.unhealthy = c.count;
-      else if (c.status === 'offline') clientStats.offline = c.count;
+      if (c.status in clientStats) clientStats[c.status] = c.count;
     });
 
     const jobStats = { total: 0, done: 0, running: 0, pending: 0, retrying: 0, failed: 0 };
@@ -589,8 +630,37 @@ const {
   getClientScores,
   syncRoundStatus,
 } = require('./flRound');
-const { runExperiment, runAblation, assertAblationCap } = require('./flExperiment');
+const { runExperiment, runAblation, assertAblationCap, startMultiRoundExperiment, getExperiment, listExperiments, recoverInterruptedExperiments } = require('./flExperiment');
+recoverInterruptedExperiments().catch((err) => console.error('[startup] experiment recovery error:', err.message));
 const { registerSimulatedClients }     = require('./simulatedClients');
+
+app.post('/fl/experiments', async (req, res) => {
+  try {
+    const exp = await startMultiRoundExperiment(req.body || {});
+    res.status(202).json({ experiment: exp });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/fl/experiments', async (req, res) => {
+  try {
+    const rows = await listExperiments(parseInt(req.query.limit, 10) || 30);
+    res.json({ experiments: rows });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/fl/experiments/:id', async (req, res) => {
+  try {
+    const exp = await getExperiment(req.params.id);
+    if (!exp) return res.status(404).json({ error: 'Experiment not found' });
+    res.json({ experiment: exp });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 // ── GET /fl/clients/scores ───────────────────────────────────────────────────
 // Score all currently registered FL clients (no round created).

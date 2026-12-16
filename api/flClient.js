@@ -31,7 +31,7 @@ async function registerClient(clientData) {
     throw new Error('memory_capability is required and must be an object');
   }
 
-  const validStatuses = ['available', 'busy', 'unhealthy', 'offline'];
+  const validStatuses = ['active', 'available', 'busy', 'unhealthy', 'offline', 'inactive', 'blacklisted'];
   if (!validStatuses.includes(status)) {
     throw new Error(`Invalid status: ${status}. Must be one of ${validStatuses.join(', ')}`);
   }
@@ -97,7 +97,7 @@ async function updateHeartbeat(clientId, status = null) {
     throw new Error('client_id is required');
   }
 
-  const validStatuses = ['available', 'busy', 'unhealthy', 'offline'];
+  const validStatuses = ['active', 'available', 'busy', 'unhealthy', 'offline', 'inactive', 'blacklisted'];
   if (status && !validStatuses.includes(status)) {
     throw new Error(`Invalid status: ${status}. Must be one of ${validStatuses.join(', ')}`);
   }
@@ -139,6 +139,7 @@ async function detectStaleClients(staleThresholdSeconds = 30) {
     SET status = 'offline'
     WHERE last_heartbeat < now() - ($1 || ' seconds')::interval
       AND status != 'offline'
+      AND (source IS NULL OR source != 'simulated')
     RETURNING *;
   `;
   return await query(sql, [staleThresholdSeconds]);
@@ -150,7 +151,7 @@ async function detectStaleClients(staleThresholdSeconds = 30) {
 async function updateClientStatusAndStats(clientId, { status = null, incrementFailure = false, incrementSuccess = false } = {}) {
   if (!clientId) return null;
 
-  const validStatuses = ['available', 'busy', 'unhealthy', 'offline'];
+  const validStatuses = ['active', 'available', 'busy', 'unhealthy', 'offline', 'inactive', 'blacklisted'];
   if (status && !validStatuses.includes(status)) {
     throw new Error(`Invalid status: ${status}. Must be one of ${validStatuses.join(', ')}`);
   }
