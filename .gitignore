@@ -38,3 +38,11 @@ fl-service/data/
 fl-service/fl_store/
 fl-service/__pycache__/
 api.zip
+
+# Local datasets
+data/
+.runtime/
+
+# Python virtual environments
+fl/venv/
+fl-service/.venv/

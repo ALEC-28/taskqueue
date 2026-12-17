@@ -17,10 +17,27 @@ const { enqueue } = require('./queue');
 const { selectClients, getRoundClients, mulberry32, seedToUint32 } = require('./clientSelector');
 const { scoreAllClients, DEFAULT_WEIGHTS } = require('./clientScoring');
 const { getClientBehaviour } = require('./simulatedClients');
+const FL_SERVICE_URL = process.env.FL_SERVICE_URL || 'http://localhost:8000';
+
 function shouldFail(seed, clientId, roundNumber, prob) {
   return seed != null
     ? mulberry32(seedToUint32(`${seed}-${clientId}-${roundNumber}`))() < prob
     : Math.random() < prob;
+}
+
+/**
+ * Ensures global model is initialized in fl-service.
+ */
+async function ensureModelInit(runId, seed = 42, dataset = 'pathmnist') {
+  try {
+    await fetch(`${FL_SERVICE_URL}/fl/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_id: runId, seed, dataset })
+    });
+  } catch (err) {
+    console.warn(`[fl-round] Model init warning (${err.message}). Is fl-service running?`);
+  }
 }
 /**
  * createAndRunRound — main entry point for starting an FL round.
@@ -44,6 +61,16 @@ async function createAndRunRound({
   fail_prob = 0,
   queue = 'default',
   seed = null,
+  algorithm = 'fedavg',
+  dataset = 'pathmnist',
+  distribution = 'non_iid',
+  mu = 0.01,
+  local_epochs = 1,
+  lr = 0.01,
+  batch_size = 64,
+  alpha = 0.5,
+  run_id = null,
+  experiment_id = null,
 } = {}) {
   if (round_number === undefined || round_number === null) {
     throw new Error('round_number is required');
@@ -55,12 +82,16 @@ async function createAndRunRound({
   if (isNaN(kNum) || kNum < 1) throw new Error('k must be a positive integer');
 
   const startedAt = new Date();
+  const runId = run_id || `fl_run_${algorithm}_${dataset}`;
+
+  // Initialize model in fl-service if not already initialized
+  await ensureModelInit(runId, seed || 42, dataset);
 
   // 1. Create fl_rounds record
   const [round] = await query(
-    `INSERT INTO fl_rounds (round_number, strategy, k, status, started_at)
-     VALUES ($1, $2, $3, 'running', $4) RETURNING *`,
-    [round_number, strategy, kNum, startedAt]
+    `INSERT INTO fl_rounds (round_number, strategy, k, status, started_at, experiment_id)
+     VALUES ($1, $2, $3, 'running', $4, $5) RETURNING *`,
+    [round_number, strategy, kNum, startedAt, experiment_id]
   );
 
   // 2. Fetch active pool
@@ -81,6 +112,7 @@ async function createAndRunRound({
 
   // 4. Enqueue fl_training jobs for each selected client
   const jobs = [];
+  let partIndex = 0;
   for (const scoredClient of selection.selected) {
     // Determine per-client failure probability from metadata
     const client = scoredClient._client || {};
@@ -99,6 +131,18 @@ async function createAndRunRound({
           client_id: scoredClient.client_id,
           fl_round: round_number,
           round_id: round.id,
+          run_id: runId,
+          model_version: round_number - 1,
+          algorithm,
+          dataset,
+          distribution,
+          mu: parseFloat(mu) || 0.01,
+          local_epochs: parseInt(local_epochs, 10) || 1,
+          lr: parseFloat(lr) || 0.01,
+          batch_size: parseInt(batch_size, 10) || 64,
+          alpha: parseFloat(alpha) || 0.5,
+          num_clients: pool.length,
+          partition_index: partIndex,
           strategy,
           duration_ms: parseInt(duration_ms, 10) || 800,
           should_fail: failNow,
@@ -108,6 +152,7 @@ async function createAndRunRound({
     );
     await enqueue(queue, job.id);
     jobs.push(job);
+    partIndex++;
   }
 
   // 5. Decrement cooldown_rounds_left for all clients (round-based cooldown)
@@ -176,34 +221,162 @@ async function getClientScores(weights = DEFAULT_WEIGHTS) {
   return scoreAllClients(allClients, weights, pool);
 }
 
+const syncingRounds = new Set();
+
 /**
  * syncRoundStatus — check whether all fl_training jobs for a round are done/failed.
+ * Idempotent and concurrency-safe: prevents duplicate aggregation.
  */
 async function syncRoundStatus(roundId) {
-  const roundJobs = await query(
-    `SELECT status FROM jobs
-     WHERE name = 'fl_training' AND (payload->>'round_id') = $1`,
-    [roundId]
-  );
-
-  if (roundJobs.length === 0) return null;
-
-  const allDone = roundJobs.every(j => j.status === 'done');
-  const anyFailed = roundJobs.some(j => j.status === 'failed');
-  const allFinished = roundJobs.every(j => ['done', 'failed'].includes(j.status));
-
-  let newStatus = 'running';
-  if (allDone) newStatus = 'done';
-  else if (allFinished && anyFailed) newStatus = 'failed';
-
-  if (newStatus !== 'running') {
-    await query(
-      `UPDATE fl_rounds SET status = $1, completed_at = now() WHERE id = $2`,
-      [newStatus, roundId]
-    );
+  if (syncingRounds.has(roundId)) {
+    return null;
   }
+  syncingRounds.add(roundId);
 
-  return { roundId, status: newStatus, jobs: roundJobs };
+  try {
+    const [round] = await query(`SELECT id, status FROM fl_rounds WHERE id = $1`, [roundId]);
+    if (!round || ['done', 'failed'].includes(round.status)) {
+      return round ? { roundId, status: round.status, alreadyTerminal: true } : null;
+    }
+
+    const roundJobs = await query(
+      `SELECT status FROM jobs
+       WHERE name = 'fl_training' AND (payload->>'round_id') = $1`,
+      [roundId]
+    );
+
+    if (roundJobs.length === 0) return null;
+
+    const allDone = roundJobs.every(j => j.status === 'done');
+    const anyFailed = roundJobs.some(j => j.status === 'failed');
+    const allFinished = roundJobs.every(j => ['done', 'failed'].includes(j.status));
+
+    let newStatus = 'running';
+    if (allDone) newStatus = 'done';
+    else if (allFinished && anyFailed) newStatus = 'failed';
+
+    if (newStatus === 'failed') {
+      await query(
+        `UPDATE fl_rounds SET status = 'failed', completed_at = now() WHERE id = $1 AND status = 'running'`,
+        [roundId]
+      );
+      return { roundId, status: 'failed', jobs: roundJobs };
+    }
+
+    if (newStatus === 'done') {
+      try {
+        const doneJobs = await query(
+          `SELECT payload FROM jobs WHERE name = 'fl_training' AND (payload->>'round_id') = $1 AND status = 'done'`,
+          [roundId]
+        );
+        if (doneJobs.length > 0) {
+          const firstP = doneJobs[0].payload || {};
+          const runId = firstP.run_id || `fl_run_main`;
+          const flRoundNum = firstP.fl_round || 1;
+          const algorithm = firstP.algorithm || 'fedavg';
+          const dataset = firstP.dataset || 'pathmnist';
+          const modelVersion = firstP.model_version !== undefined ? firstP.model_version : flRoundNum - 1;
+
+          // Extract and validate actual num_samples from each completed client job
+          const updates = [];
+          for (const j of doneJobs) {
+            const p = j.payload || {};
+            const numSamples = parseInt(p.num_samples, 10);
+            if (!p.client_id) {
+              console.warn(`[fl-round] Skipping job with missing client_id`);
+              continue;
+            }
+            if (isNaN(numSamples) || numSamples <= 0) {
+              throw new Error(`Invalid or missing num_samples (${p.num_samples}) for client '${p.client_id}'`);
+            }
+            updates.push({
+              client_id: p.client_id,
+              num_samples: numSamples,
+            });
+          }
+
+          if (updates.length === 0) {
+            throw new Error(`Cannot aggregate round ${flRoundNum}: zero valid client updates found`);
+          }
+
+          const totalSamples = updates.reduce((sum, u) => sum + u.num_samples, 0);
+          console.log(`[fl-round] Triggering aggregation for round ${flRoundNum} with ${updates.length} client updates (total samples: ${totalSamples})...`);
+          updates.forEach((u) => {
+            const weight = (u.num_samples / totalSamples).toFixed(4);
+            console.log(`  → Client '${u.client_id}': samples=${u.num_samples}, weight=${weight}`);
+          });
+
+          const aggRes = await fetch(`${FL_SERVICE_URL}/fl/aggregate-sync`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              step_id: `agg_${flRoundNum}_${Date.now()}`,
+              run_id: runId,
+              round: flRoundNum,
+              model_version: modelVersion,
+              algorithm,
+              updates,
+              dataset,
+            })
+          });
+
+          if (!aggRes.ok) {
+            throw new Error(`Aggregation failed with HTTP ${aggRes.status}`);
+          }
+
+          const aggData = await aggRes.json();
+          console.log(`[fl-round] Aggregation successful. New model version: ${aggData.result?.new_model_version}`);
+
+          // Evaluate global model on held-out test split
+          const evalRes = await fetch(`${FL_SERVICE_URL}/fl/evaluate-sync`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              step_id: `eval_${flRoundNum}_${Date.now()}`,
+              run_id: runId,
+              round: flRoundNum,
+              model_version: aggData.result?.new_model_version || (modelVersion + 1),
+              dataset,
+            })
+          });
+
+          if (!evalRes.ok) {
+            throw new Error(`Evaluation failed with HTTP ${evalRes.status}`);
+          }
+
+          const evalData = await evalRes.json();
+          const evalAcc = evalData.result?.accuracy ?? null;
+          const evalLoss = evalData.result?.loss ?? null;
+          const newVersion = aggData.result?.new_model_version ?? (modelVersion + 1);
+          console.log(`[fl-round] Global Evaluation -> Accuracy: ${evalAcc?.toFixed?.(4) ?? evalAcc}, Loss: ${evalLoss?.toFixed?.(4) ?? evalLoss}`);
+
+          await query(
+            `UPDATE fl_rounds
+             SET status = 'done', completed_at = now(), accuracy = $2, loss = $3, model_version = $4, total_samples = $5
+             WHERE id = $1 AND status = 'running'`,
+            [roundId, evalAcc, evalLoss, newVersion, totalSamples]
+          );
+          return { roundId, status: 'done', accuracy: evalAcc, loss: evalLoss, model_version: newVersion, total_samples: totalSamples, jobs: roundJobs };
+        }
+
+        await query(
+          `UPDATE fl_rounds SET status = 'done', completed_at = now() WHERE id = $1 AND status = 'running'`,
+          [roundId]
+        );
+      } catch (aggErr) {
+        console.error('[fl-round] Aggregation/Evaluation trigger error:', aggErr.message);
+        await query(
+          `UPDATE fl_rounds SET status = 'failed', completed_at = now() WHERE id = $1 AND status = 'running'`,
+          [roundId]
+        );
+        return { roundId, status: 'failed', error: aggErr.message, jobs: roundJobs };
+      }
+    }
+
+    return { roundId, status: newStatus, jobs: roundJobs };
+  } finally {
+    syncingRounds.delete(roundId);
+  }
 }
 
 module.exports = {
